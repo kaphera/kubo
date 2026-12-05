@@ -29,7 +29,7 @@
 //! impl Gate<Database> for ResolveDatabase {
 //!     type Error = MyError;
 //!
-//!     async fn evaluate(&self, cx: &ReconcileContext<Database>, handle: &KubeHandle) -> Result<Outcome<String>, Self::Error> {
+//!     async fn evaluate(&self, cx: &ReconcileContext<Database>, handle: &KubeHandle, state: Readonly<&State>) -> Result<Outcome<String>, Self::Error> {
 //!         let db = handle.get::<Database>(&ObjectRef::new(&self.namespace, &self.name)).await?;
 //!         match db {
 //!             Some(db) if is_ready(&db) => Ok(Outcome::Pass(db.status.url.unwrap())),
@@ -49,14 +49,19 @@
 use async_trait::async_trait;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 
-use crate::{ReconcileContext, backoff::Backoff, environment::KubeHandle, state::StateKey};
+use crate::{
+    ReconcileContext,
+    backoff::Backoff,
+    environment::KubeHandle,
+    state::{Readonly, State, StateKey},
+};
 
 /// A read-only dependency check that either passes (producing a value) or
 /// waits (producing a condition for status and a backoff for requeue timing).
 ///
 /// Gates implement [`StateKey`] to declare their output type. The framework
-/// inserts the `Pass` value into the pipeline's [`State`](crate::state::State)
-/// bag automatically — gates never touch state directly.
+/// inserts the `Pass` value into the pipeline's [`State`] bag automatically;
+/// gates only ever see the bag through [`Readonly`].
 #[async_trait]
 pub trait Gate<K: Send + Sync = ()>: StateKey {
     /// The error type returned when the gate encounters an unrecoverable failure.
@@ -66,6 +71,10 @@ pub trait Gate<K: Send + Sync = ()>: StateKey {
 
     /// Evaluate the gate against the current cluster state.
     ///
+    /// `state` holds the outputs of the steps that ran before this one, so a
+    /// gate can build on what they resolved. It is read-only: the framework
+    /// stores the `Pass` value.
+    ///
     /// Return `Outcome::Pass(value)` when the dependency is satisfied, or
     /// `Outcome::Wait { condition, backoff }` when it is not yet ready.
     /// Returning `Err` signals a hard failure that aborts the reconcile pass.
@@ -73,6 +82,7 @@ pub trait Gate<K: Send + Sync = ()>: StateKey {
         &self,
         cx: &ReconcileContext<K>,
         handle: &KubeHandle,
+        state: Readonly<&State>,
     ) -> Result<Outcome<<Self as StateKey>::Value>, Self::Error>;
 }
 

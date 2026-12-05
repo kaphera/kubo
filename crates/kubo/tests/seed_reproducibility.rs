@@ -7,8 +7,8 @@
 //! - A deliberately flaky test fails at a known seed and prints the canonical
 //!   "rerun from this seed" message (manual gate; passes in normal CI).
 
-use kubo::testing::fixtures::{DummyListener, DummyResource, dummy};
 use kubo::test as kubo_test;
+use kubo::testing::fixtures::{DummyListener, DummyResource, dummy};
 
 /// Property check: for all seeds 0..64 the `DummyListener` converges.
 ///

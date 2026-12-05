@@ -46,7 +46,7 @@
 //! use kubo::listener::{ListenerContext, Listener};
 //! use kubo::reconcile::{ReadyReconcile, Reconcile};
 //! use kubo::runtime::Runtime;
-//! use kubo::{environment::KubeHandle, gate::{Gate, Outcome}, state::StateKey, HasConditions, ReconcileContext, ReconcilerError};
+//! use kubo::{environment::KubeHandle, gate::{Gate, Outcome}, state::{Readonly, State, StateKey}, HasConditions, ReconcileContext, ReconcilerError};
 //!
 //! #[derive(CustomResource, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 //! #[kube(group = "example.com", version = "v1", kind = "Website", status = "WebsiteStatus", namespaced)]
@@ -75,7 +75,7 @@
 //! #[kubo::async_trait]
 //! impl Gate<Website> for ResolveHost {
 //!     type Error = ReconcilerError;
-//!     async fn evaluate(&self, _cx: &ReconcileContext<Website>, _handle: &KubeHandle) -> Result<Outcome<String>, Self::Error> {
+//!     async fn evaluate(&self, _cx: &ReconcileContext<Website>, _handle: &KubeHandle, _state: Readonly<&State>) -> Result<Outcome<String>, Self::Error> {
 //!         Ok(Outcome::Pass("https://example.com".into()))
 //!     }
 //! }

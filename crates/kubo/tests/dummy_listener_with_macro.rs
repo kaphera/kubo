@@ -6,8 +6,8 @@
 //! - A single-world test converges a `DummyResource` to `Ready=True`.
 //! - A two-world test drives independent clusters on the same runtime.
 
-use kubo::testing::fixtures::{DummyListener, DummyResource, dummy};
 use kubo::test as kubo_test;
+use kubo::testing::fixtures::{DummyListener, DummyResource, dummy};
 
 #[kubo_test]
 async fn converges(world: &mut World) {

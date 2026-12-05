@@ -26,7 +26,7 @@ use kubo::{
     environment::{EnvironmentError, KubeHandle},
     gate::{Gate, Outcome},
     reconcile::Reconcile,
-    state::{State, StateKey},
+    state::{Readonly, State, StateKey},
     status::ResourceStatus,
     testing::World,
 };
@@ -89,6 +89,7 @@ impl Gate<LedgerResource> for WaitOnceGate {
         &self,
         cx: &ReconcileContext<LedgerResource>,
         _handle: &KubeHandle,
+        _state: Readonly<&State>,
     ) -> Result<Outcome<()>, Self::Error> {
         if self.pass.load(Ordering::Relaxed) {
             Ok(Outcome::Pass(()))

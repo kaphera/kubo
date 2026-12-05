@@ -81,7 +81,7 @@ use crate::{
     environment::KubeHandle,
     gate::{Gate, Outcome},
     poll::{Poll, PollState},
-    state::{State, StateError, StateKey},
+    state::{Readonly, State, StateError, StateKey},
 };
 
 enum SubStepResult {
@@ -125,7 +125,7 @@ where
         handle: &KubeHandle,
         state: &mut State,
     ) -> Result<SubStepResult, ReconcilerError> {
-        match self.gate.evaluate(cx, handle).await {
+        match self.gate.evaluate(cx, handle, Readonly::new(state)).await {
             Ok(Outcome::Pass(v)) => {
                 state.insert::<G>(v);
                 Ok(SubStepResult::Continue)

@@ -9,12 +9,12 @@
 //! A single `SEED=N` environment variable reproduces both the proptest case
 //! sequence and the fake API server's RNG state byte-for-byte.
 
+use kubo::property_test as kubo_property_test;
 use kubo::testing::{
     fixtures::{DummyListener, DummyStatus, dummy_from_spec},
     properties::{assert_converges, assert_monotonic, is_ready},
     strategies::any_dummy_spec,
 };
-use kubo::property_test as kubo_property_test;
 
 /// Property test: `DummyListener` converges and is monotonic on a single object
 /// with a strategy-generated spec, using direct reconcile (Layer 2).

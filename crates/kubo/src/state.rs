@@ -115,6 +115,74 @@ impl State {
     }
 }
 
+/// A read-only view of the pipeline [`State`].
+///
+/// Steps that must not write to the bag, such as gates, receive
+/// `Readonly<&State>`. It offers the same lookups as `State` and no way to
+/// reach the bag itself.
+///
+/// ```
+/// # use kubo::state::{Readonly, State, StateKey};
+/// struct ResolveDatabase;
+/// # impl StateKey for ResolveDatabase { type Value = String; }
+/// let mut state = State::new();
+/// state.insert::<ResolveDatabase>("jdbc:postgresql://db:5432".to_string());
+///
+/// let state = Readonly::new(&state);
+/// assert_eq!(
+///     state.get::<ResolveDatabase>(),
+///     Some(&"jdbc:postgresql://db:5432".to_string())
+/// );
+/// assert!(state.contains::<ResolveDatabase>());
+/// ```
+pub struct Readonly<T>(T);
+
+impl<T> Readonly<T> {
+    /// Wrap a reference to the state bag in its read-only view.
+    pub fn new(inner: T) -> Self {
+        Self(inner)
+    }
+}
+
+impl<T> Clone for Readonly<T>
+where
+    T: Clone,
+{
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> Copy for Readonly<T> where T: Copy {}
+
+impl<T> std::fmt::Debug for Readonly<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Readonly").finish_non_exhaustive()
+    }
+}
+
+impl<'a> Readonly<&'a State> {
+    /// Retrieve a reference to the value for key `K`, or `None` if absent.
+    ///
+    /// The reference lives as long as the state bag, not as the view.
+    pub fn get<K: StateKey>(&self) -> Option<&'a K::Value> {
+        self.0.get::<K>()
+    }
+
+    /// Retrieve the value for key `K`, or return a descriptive error
+    /// identifying the missing key and expected type by name.
+    ///
+    /// The reference lives as long as the state bag, not as the view.
+    pub fn require<K: StateKey>(&self) -> Result<&'a K::Value, StateError> {
+        self.0.require::<K>()
+    }
+
+    /// Check whether a value for key `K` has been inserted.
+    pub fn contains<K: StateKey>(&self) -> bool {
+        self.0.contains::<K>()
+    }
+}
+
 /// Framework-provided key that signals an annotation-triggered rotation was
 /// requested on the reconciled resource.
 ///

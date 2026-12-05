@@ -30,7 +30,7 @@ use kubo::{
     gate::{Gate, Outcome},
     poll::{Poll, PollState},
     reconcile::Reconcile,
-    state::{State, StateKey},
+    state::{Readonly, State, StateKey},
     testing::World,
     utils::ConditionContext,
 };
@@ -128,6 +128,7 @@ impl Gate<VaultKvMount> for ResolveVaultInstance {
         &self,
         cx: &ReconcileContext<VaultKvMount>,
         handle: &KubeHandle,
+        _state: Readonly<&State>,
     ) -> Result<Outcome<String>, Self::Error> {
         let r = ObjectRef::new(&cx.object.namespace, &self.instance_ref);
         let instance: Option<VaultInstance> = handle.get(&r).await?;
@@ -408,7 +409,11 @@ async fn gate_waits_when_instance_missing() {
         condition: &cond_cx,
         cr: &*kvm,
     };
-    let result = gate.evaluate(&rcx, &handle).await.unwrap();
+    let state = State::new();
+    let result = gate
+        .evaluate(&rcx, &handle, Readonly::new(&state))
+        .await
+        .unwrap();
     assert!(!result.is_pass());
 }
 
@@ -430,7 +435,11 @@ async fn gate_passes_when_instance_ready() {
         condition: &cond_cx,
         cr: &*kvm,
     };
-    let result = gate.evaluate(&rcx, &handle).await.unwrap();
+    let state = State::new();
+    let result = gate
+        .evaluate(&rcx, &handle, Readonly::new(&state))
+        .await
+        .unwrap();
     assert!(result.is_pass());
 }
 

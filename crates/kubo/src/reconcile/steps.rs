@@ -9,7 +9,7 @@ use crate::{
     gate::{Gate, Outcome},
     poll::{Poll, PollState},
     reconcile::ReconcilerError,
-    state::{State, StateKey},
+    state::{Readonly, State, StateKey},
 };
 
 use super::ReconcileContext;
@@ -77,7 +77,7 @@ where
         handle: &'a KubeHandle,
         state: &mut State,
     ) -> StepProgress {
-        match self.gate.evaluate(cx, handle).await {
+        match self.gate.evaluate(cx, handle, Readonly::new(state)).await {
             Ok(Outcome::Pass(v)) => {
                 state.insert::<G>(v);
                 StepProgress::Continue
@@ -120,7 +120,7 @@ where
         handle: &'a KubeHandle,
         state: &mut State,
     ) -> StepProgress {
-        match self.gate.evaluate(cx, handle).await {
+        match self.gate.evaluate(cx, handle, Readonly::new(state)).await {
             Ok(Outcome::Pass(v)) => {
                 state.insert::<J>(v);
                 StepProgress::Continue
