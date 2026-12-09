@@ -23,7 +23,7 @@
 
 use kube::{
     Api,
-    api::{DeleteParams, DynamicObject, Patch, PatchParams},
+    api::{DeleteParams, DynamicObject, Patch, PatchParams, PropagationPolicy},
     discovery::ApiResource,
 };
 use serde_json::json;
@@ -95,6 +95,22 @@ impl KubeHandle {
     /// see [`KubeHandle::patch_status`].
     fn ssa_params_force(&self) -> PatchParams {
         PatchParams::apply(&self.field_manager).force()
+    }
+
+    /// Delete parameters for handle deletes.
+    ///
+    /// Propagation is explicitly `Background`: an unspecified policy falls
+    /// back to the apiserver's per-resource default, which for many
+    /// resources is to *orphan* dependents — deleting a Job then leaves its
+    /// pods behind forever. `Background` guarantees the dependents are
+    /// collected (asynchronously, without blocking the delete) while the
+    /// object itself disappears immediately, which is the behaviour every
+    /// reconciler delete in this framework wants.
+    fn delete_params() -> DeleteParams {
+        DeleteParams {
+            propagation_policy: Some(PropagationPolicy::Background),
+            ..Default::default()
+        }
     }
 
     // ── Namespaced ────────────────────────────────────────────────────────────
@@ -194,12 +210,15 @@ impl KubeHandle {
     }
 
     /// Delete a namespaced resource.
+    ///
+    /// Dependents are collected in the background — the object disappears
+    /// immediately; owner-referenced dependents follow asynchronously.
     pub async fn delete<T: NamespaceResource>(
         &self,
         r: &ObjectRef,
     ) -> Result<(), EnvironmentError> {
         let api = Api::<T>::namespaced(self.client.clone(), &r.namespace);
-        api.delete(&r.name, &DeleteParams::default()).await?;
+        api.delete(&r.name, &Self::delete_params()).await?;
         Ok(())
     }
 
@@ -282,12 +301,15 @@ impl KubeHandle {
     }
 
     /// Delete a cluster-scoped resource by name.
+    ///
+    /// Dependents are collected in the background, exactly as the
+    /// namespaced [`KubeHandle::delete`].
     pub async fn delete_cluster<T: ClusterResource>(
         &self,
         name: &str,
     ) -> Result<(), EnvironmentError> {
         let api = Api::<T>::all(self.client.clone());
-        api.delete(name, &DeleteParams::default()).await?;
+        api.delete(name, &Self::delete_params()).await?;
         Ok(())
     }
 

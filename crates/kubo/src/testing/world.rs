@@ -32,7 +32,7 @@ use std::{fmt::Debug, sync::Arc, time::Duration};
 use futures::StreamExt as _;
 use kube::{
     Api,
-    api::{Patch, PatchParams},
+    api::{DeleteParams, Patch, PatchParams, PropagationPolicy},
     runtime::{Controller, controller::Action, watcher::Config as WatcherConfig},
 };
 use serde::de::DeserializeOwned;
@@ -290,13 +290,24 @@ impl World {
 
     /// Delete a typed resource via HTTP, triggering watch broadcasts.
     ///
-    /// Uses default delete options (no grace period override).  If the object
-    /// has finalizers the fake will tombstone it rather than remove it.
+    /// Mirrors [`KubeHandle::delete`](crate::environment::KubeHandle::delete):
+    /// explicit background propagation, so dependents are collected rather
+    /// than orphaned, and no grace-period override.  If the object has
+    /// finalizers the fake will tombstone it rather than remove it.  (The
+    /// fake currently ignores the propagation policy; it is stated on the
+    /// wire regardless, so the harness cannot drift from production
+    /// semantics.)
     pub async fn delete<T: NamespaceResource>(&self, ns: &str, name: &str) {
         let api: Api<T> = Api::namespaced(self.client.clone(), ns);
-        api.delete(name, &Default::default())
-            .await
-            .expect("World::delete failed");
+        api.delete(
+            name,
+            &DeleteParams {
+                propagation_policy: Some(PropagationPolicy::Background),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("World::delete failed");
     }
 
     // ── Time-control methods ──────────────────────────────────────────────────
@@ -643,8 +654,15 @@ impl World {
             }
             Op::Delete { namespace, name } => {
                 let api: Api<T> = Api::namespaced(self.client.clone(), &namespace);
-                // Silently ignore any error (object may not exist yet).
-                let _ = api.delete(&name, &Default::default()).await;
+                let _ = api
+                    .delete(
+                        &name,
+                        &DeleteParams {
+                            propagation_policy: Some(PropagationPolicy::Background),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
             }
         }
     }

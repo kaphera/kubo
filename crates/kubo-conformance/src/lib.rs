@@ -1650,7 +1650,9 @@ async fn run_step(
         }
         StepKind::Delete => {
             // Wire shape mirrors `KubeHandle::delete`: plain DELETE, no body, no
-            // preconditions.  The fake's `finalizer_delete` is finalizer-aware:
+            // preconditions, and the same explicit background propagation the
+            // handle sends (see `KubeHandle::delete_params`). The fake's
+            // `finalizer_delete` is finalizer-aware:
             // if `metadata.finalizers` is non-empty it sets `deletionTimestamp`
             // (stable sentinel) and retains the object, broadcasting MODIFIED;
             // otherwise it removes the object and broadcasts DELETED.
@@ -1663,7 +1665,7 @@ async fn run_step(
             // the subsequent GET's status code (200 vs 404).
             let req = Request::builder()
                 .method(Method::DELETE)
-                .uri(path)
+                .uri(format!("{path}?propagationPolicy=Background"))
                 .body(Full::new(Bytes::new()))
                 .expect("conformance: failed to build DELETE request");
 
@@ -2372,15 +2374,17 @@ async fn run_k3d_step(
         }
         StepKind::Delete => {
             // Wire shape mirrors `KubeHandle::delete`: plain DELETE, no body, no
-            // preconditions.  If the object has finalizers, the apiserver sets
-            // `deletionTimestamp` and retains it; otherwise it removes the object
-            // immediately.  The response body is a Kubernetes `Status` object
-            // (not the resource) and the framework discards it
-            // (`KubeHandle::delete` returns `Ok(())`), so only the status code is
-            // recorded.  Retention vs removal is pinned by the subsequent GET.
+            // preconditions, and the same explicit background propagation the
+            // handle sends (see `KubeHandle::delete_params`).  If the object has
+            // finalizers, the apiserver sets `deletionTimestamp` and retains
+            // it; otherwise it removes the object immediately.  The response
+            // body is a Kubernetes `Status` object (not the resource); the
+            // framework discards it (`KubeHandle::delete` returns `Ok(())`),
+            // so only the status code is recorded.  Retention vs removal is
+            // pinned by the subsequent GET.
             let req = http::Request::builder()
                 .method("DELETE")
-                .uri(path)
+                .uri(format!("{path}?propagationPolicy=Background"))
                 .header("accept", "application/json")
                 .body(Vec::<u8>::new())
                 .expect("k3d: failed to build DELETE request");
