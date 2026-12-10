@@ -1085,10 +1085,13 @@ fn route(
         } => handle_collection(
             method,
             query,
-            &group,
-            &version,
-            &resource,
-            namespace.as_deref(),
+            body,
+            Collection {
+                group: &group,
+                version: &version,
+                resource: &resource,
+                namespace: namespace.as_deref(),
+            },
             store,
         ),
 
@@ -1104,17 +1107,29 @@ fn route(
     }
 }
 
-// ── Collection handler (LIST + WATCH) ─────────────────────────────────────────
+// ── Collection handler (LIST + WATCH + CREATE) ────────────────────────────────
+
+/// The `(group, version, resource[, namespace])` addressing of a collection
+/// route, bundled so the collection handlers stay within clippy's argument
+/// count.
+struct Collection<'a> {
+    group: &'a str,
+    version: &'a str,
+    resource: &'a str,
+    namespace: Option<&'a str>,
+}
 
 fn handle_collection(
     method: &Method,
     query: &str,
-    group: &str,
-    version: &str,
-    resource: &str,
-    namespace: Option<&str>,
+    body: Bytes,
+    collection: Collection<'_>,
     store: Arc<Mutex<Store>>,
 ) -> Result<Response<ResponseBody>, BoxError> {
+    if *method == Method::POST {
+        return handle_create(body, collection, store);
+    }
+
     if *method != Method::GET {
         return json_response(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -1129,10 +1144,21 @@ fn handle_collection(
         .unwrap_or(false);
 
     if is_watch {
-        handle_watch(group, version, resource, namespace, store)
+        handle_watch(
+            collection.group,
+            collection.version,
+            collection.resource,
+            collection.namespace,
+            store,
+        )
     } else {
         let store_guard = store.lock().unwrap();
-        let mut items = store_guard.list(group, version, resource, namespace);
+        let mut items = store_guard.list(
+            collection.group,
+            collection.version,
+            collection.resource,
+            collection.namespace,
+        );
         let rv = store_guard.resource_version;
         drop(store_guard);
 
@@ -1148,10 +1174,10 @@ fn handle_collection(
             items.retain(|obj| matches_label_selector(obj, selector));
         }
 
-        let api_version = if group.is_empty() {
-            version.to_string()
+        let api_version = if collection.group.is_empty() {
+            collection.version.to_string()
         } else {
-            format!("{}/{}", group, version)
+            format!("{}/{}", collection.group, collection.version)
         };
 
         json_response(
@@ -1167,6 +1193,99 @@ fn handle_collection(
             }),
         )
     }
+}
+
+// ── Create (POST) ─────────────────────────────────────────────────────────────
+
+/// Handle a POST to a collection: create a single object.
+///
+/// Mirrors the parts of the real apiserver's create semantics that client
+/// code depends on: the name comes from `metadata.name`, the namespace is
+/// defaulted from the request path, a duplicate name answers 409 with a
+/// `Status` body (so `kube::Error::Api` carries a proper ErrorResponse),
+/// and the stored object — with `resourceVersion` and `generation` stamped
+/// by the store — is returned with 201.
+fn handle_create(
+    body: Bytes,
+    collection: Collection<'_>,
+    store: Arc<Mutex<Store>>,
+) -> Result<Response<ResponseBody>, BoxError> {
+    let mut obj: Value = match serde_json::from_slice(&body) {
+        Ok(obj) => obj,
+        Err(error) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "kind": "Status",
+                    "apiVersion": "v1",
+                    "status": "Failure",
+                    "message": format!("request body is not valid json: {error}"),
+                    "reason": "BadRequest",
+                    "code": 400,
+                }),
+            );
+        }
+    };
+
+    let name = obj
+        .get("metadata")
+        .and_then(|metadata| metadata.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if name.is_empty() {
+        return json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            serde_json::json!({
+                "kind": "Status",
+                "apiVersion": "v1",
+                "status": "Failure",
+                "message": "metadata.name is required",
+                "reason": "Invalid",
+                "code": 422,
+            }),
+        );
+    }
+
+    let key = StoreKey {
+        group: collection.group.to_string(),
+        version: collection.version.to_string(),
+        resource: collection.resource.to_string(),
+        namespace: collection.namespace.map(str::to_string),
+        name: name.clone(),
+    };
+
+    let mut store_guard = store.lock().unwrap();
+    if store_guard.get(&key).is_some() {
+        return json_response(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "kind": "Status",
+                "apiVersion": "v1",
+                "status": "Failure",
+                "message": format!("{} \"{name}\" already exists", collection.resource),
+                "reason": "AlreadyExists",
+                "code": 409,
+            }),
+        );
+    }
+
+    // Default the namespace from the request path (the apiserver derives it
+    // from the URL, not the body) and stamp `generation` the way the SSA
+    // path does for new objects.
+    if let Some(metadata) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+        if let Some(namespace) = collection.namespace {
+            metadata
+                .entry("namespace")
+                .or_insert_with(|| Value::String(namespace.to_string()));
+        }
+        metadata
+            .entry("generation")
+            .or_insert_with(|| Value::from(1u64));
+    }
+
+    let stored = store_guard.upsert(key, obj);
+    json_response(StatusCode::CREATED, stored)
 }
 
 /// Upgrade a `GET ?watch=1` request to a streaming watch response.
@@ -1668,11 +1787,94 @@ fn not_found_status(name: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::matches_label_selector;
+    use super::{FakeApiServer, StatusCode, matches_label_selector, route};
+    use bytes::Bytes;
+    use http::Method;
     use serde_json::json;
+    use std::sync::Arc;
 
     fn obj_with_labels(labels: serde_json::Value) -> serde_json::Value {
         json!({ "metadata": { "labels": labels } })
+    }
+
+    #[test]
+    fn create_post_stores_the_object_and_answers_201() {
+        let server = FakeApiServer::new();
+        let body = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": { "name": "web" },
+            "spec": { "replicas": 1 },
+        })
+        .to_string();
+
+        let response = route(
+            &Method::POST,
+            "/apis/apps/v1/namespaces/prod/deployments",
+            "",
+            "application/json",
+            Bytes::from(body),
+            Arc::clone(&server.store),
+        )
+        .expect("create should route");
+
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let stored = server
+            .get_raw("apps", "v1", "deployments", Some("prod"), "web")
+            .expect("the created object must be stored");
+        assert_eq!(stored["metadata"]["namespace"], "prod");
+        assert_eq!(stored["metadata"]["generation"], 1);
+        assert_eq!(stored["metadata"]["resourceVersion"], "1");
+        assert_eq!(stored["spec"]["replicas"], 1);
+    }
+
+    #[test]
+    fn create_post_conflicts_on_a_duplicate_name() {
+        let server = FakeApiServer::new();
+        server.insert(
+            "apps",
+            "v1",
+            "deployments",
+            Some("prod"),
+            "web",
+            json!({ "metadata": { "name": "web" } }),
+        );
+        let body = json!({ "metadata": { "name": "web" } }).to_string();
+
+        let response = route(
+            &Method::POST,
+            "/apis/apps/v1/namespaces/prod/deployments",
+            "",
+            "application/json",
+            Bytes::from(body),
+            Arc::clone(&server.store),
+        )
+        .expect("create should route");
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn create_post_requires_metadata_name() {
+        let server = FakeApiServer::new();
+        let body = json!({ "metadata": {} }).to_string();
+
+        let response = route(
+            &Method::POST,
+            "/apis/apps/v1/namespaces/prod/deployments",
+            "",
+            "application/json",
+            Bytes::from(body),
+            Arc::clone(&server.store),
+        )
+        .expect("create should route");
+
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            server
+                .list_refs("apps", "v1", "deployments", Some("prod"))
+                .is_empty()
+        );
     }
 
     #[test]
