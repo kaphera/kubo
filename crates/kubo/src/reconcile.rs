@@ -96,6 +96,18 @@ pub enum ReconcileError {
     Finalizer(#[from] EnvironmentError),
 }
 
+/// A 404 from a finalizer patch, which by construction targets the
+/// reconciled object itself and nothing else: the object was deleted under
+/// the reconcile mid-flight. Scoped on purpose — the same 404 surfacing from
+/// an effect or gate call on some *other* object is an ordinary error and
+/// stays loud.
+fn reconciled_object_is_gone(error: &EnvironmentError) -> bool {
+    matches!(
+        error,
+        EnvironmentError::Kube(kube::Error::Api(status)) if status.code == 404
+    )
+}
+
 /// Builder and runner for a complete reconcile pass (apply + cleanup).
 ///
 /// The reconciler owns the full lifecycle: it manages the finalizer
@@ -338,9 +350,18 @@ impl<'r, R: NamespaceResource + HasConditions> Reconcile<'r, R> {
     /// Full reconcile lifecycle: finalizer management + pipeline execution.
     ///
     /// Ensures the finalizer is present before applying, runs cleanup on
-    /// deletion, and removes the finalizer once cleanup succeeds. This is
-    /// the standard entry point for controllers that own external resources
+    /// deletion, and removes the finalizer once cleanup succeeds. This is the
+    /// standard entry point for controllers that own external resources
     /// requiring cleanup guarantees.
+    ///
+    /// If the object is deleted mid-flight — the reconcile holds a stale
+    /// snapshot and the API server no longer has the object — the finalizer
+    /// patch returns 404 and the pass ends quietly with
+    /// [`Action::await_change`]: there is nothing left to reconcile and
+    /// nothing worth requeueing for. This tolerance is scoped to the two
+    /// finalizer patches below, which target the reconciled object and
+    /// nothing else; 404s from effects and gates on *other* objects flow
+    /// through the ordinary error path and stay loud.
     ///
     /// The closure receives the current pipeline [`State`] bag and the
     /// previous resource-specific status `T`. The framework wraps `T` in
@@ -376,9 +397,20 @@ impl<'r, R: NamespaceResource + HasConditions> Reconcile<'r, R> {
                     .into_iter()
                     .filter(|f| f.as_str() != finalizer_name)
                     .collect();
-                self.handle
+                if let Err(error) = self
+                    .handle
                     .patch_finalizers::<R>(&obj_ref, finalizers)
-                    .await?;
+                    .await
+                {
+                    // The object still carried our finalizer when this pass
+                    // started, so the only way it can be gone now is a racing
+                    // duplicate pass that finished the same cleanup and
+                    // removed the finalizer first. Cleanup is done either way.
+                    if reconciled_object_is_gone(&error) {
+                        return Ok(action);
+                    }
+                    return Err(ReconcileError::Finalizer(error));
+                }
             }
             Ok(action)
         } else {
@@ -388,9 +420,18 @@ impl<'r, R: NamespaceResource + HasConditions> Reconcile<'r, R> {
                 let obj_ref = ObjectRef::new(&namespace, &name);
                 let mut new_finalizers = existing_finalizers;
                 new_finalizers.push(finalizer_name.to_string());
-                self.handle
+                if let Err(error) = self
+                    .handle
                     .patch_finalizers::<R>(&obj_ref, new_finalizers)
-                    .await?;
+                    .await
+                {
+                    // The object vanished between the trigger and this pass;
+                    // the apply pipeline has nothing to work on.
+                    if reconciled_object_is_gone(&error) {
+                        return Ok(Action::await_change());
+                    }
+                    return Err(ReconcileError::Finalizer(error));
+                }
             }
 
             self.converge::<T, F>(build_status).await

@@ -15,7 +15,7 @@ use kube::{
     runtime::{Controller, controller::Action},
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     HasConditions,
@@ -211,12 +211,27 @@ impl Runtime {
                         ctrl_ctx,
                     )
                     .for_each(|res| async move {
-                        if let Err(e) = res {
-                            error!(
-                                controller = L::NAME,
-                                error = ?e,
-                                "Reconciliation failed"
-                            );
+                        let Err(e) = res else { return };
+                        match &e {
+                            // A scheduled reconcile whose object no longer
+                            // exists: the object was deleted between the
+                            // trigger and this pass. Expected on every
+                            // deletion that lands mid-requeue — kube-rs
+                            // itself calls this "usually not a problem".
+                            kube::runtime::controller::Error::ObjectNotFound(_) => {
+                                debug!(
+                                    controller = L::NAME,
+                                    error = ?e,
+                                    "reconciled object is gone"
+                                );
+                            }
+                            _ => {
+                                error!(
+                                    controller = L::NAME,
+                                    error = ?e,
+                                    "Reconciliation failed"
+                                );
+                            }
                         }
                     })
                     .await;

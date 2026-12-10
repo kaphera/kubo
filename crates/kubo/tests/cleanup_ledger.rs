@@ -676,3 +676,149 @@ async fn effect_name_override_pins_stable_ledger_key() {
         "ledger holds the pinned name, not the Rust type name"
     );
 }
+
+// ═══════════════════════════════════════════════════════════════════════
+// Mid-flight deletion: the reconciled object vanishes under the pass.
+// The finalizer patches target the reconciled object and nothing else,
+// so their 404s mean "object gone" and end the pass quietly. 404s on
+// other objects — the whole point of the scoping — stay errors.
+// ═══════════════════════════════════════════════════════════════════════
+
+/// The object is deleted between the trigger and the apply pass: the
+/// finalizer-add patch 404s and the pass must end quietly with
+/// `await_change` — no error, no requeue, no pipeline run on a corpse.
+#[tokio::test]
+async fn finalizer_add_on_a_vanished_object_awaits_change_quietly() {
+    let world = World::builder().build().await;
+    let handle = handle_for(&world);
+
+    // A stale snapshot of an object the store no longer has (deleted
+    // mid-flight before this pass started). The finalizer is absent, so
+    // `execute` tries to add it — and the patch lands on nothing.
+    let obj = make_obj("ns", "gone", false);
+
+    let a = Arc::new(AtomicUsize::new(0));
+    let result = Reconcile::new(&handle, obj)
+        .effect(EffectA { cleaned_up: a.clone() })
+        .execute("test-finalizer", |_state, _prev: &LedgerFields| {
+            LedgerFields { touched: None }
+        })
+        .await;
+
+    assert_eq!(
+        result.unwrap(),
+        Action::await_change(),
+        "the object is gone: the pass ends quietly, it does not error or requeue"
+    );
+    assert_eq!(
+        a.load(Ordering::Relaxed),
+        0,
+        "the apply pipeline must not run against a deleted object"
+    );
+}
+
+/// A duplicate cleanup pass races the winning one: the winner strikes the
+/// ledger and removes the finalizer, the API server GCs the object, and the
+/// stale pass's finalizer-removal patch 404s. Cleanup already succeeded —
+/// the stale pass must return quietly, not error-and-requeue forever.
+#[tokio::test]
+async fn finalizer_removal_on_a_vanished_object_is_success() {
+    let world = World::builder().build().await;
+    let handle = handle_for(&world);
+
+    // A stale deleting snapshot: the ledger still names EffectA (the winner
+    // struck it in its own status patch, but this snapshot predates that),
+    // our finalizer is present, and the object is not in the store.
+    let mut obj = LedgerResource::new("gone", LedgerSpec { field: "v".into() });
+    obj.metadata.namespace = Some("ns".to_string());
+    obj.metadata.finalizers = Some(vec!["test-finalizer".to_string()]);
+    obj.metadata.deletion_timestamp =
+        Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+            k8s_openapi::jiff::Timestamp::now(),
+        ));
+    obj.status = Some(ResourceStatus {
+        conditions: vec![],
+        observed_generation: None,
+        pending_cleanup: vec![std::any::type_name::<EffectA>().to_string()],
+        resource: LedgerFields { touched: None },
+    });
+
+    let a = Arc::new(AtomicUsize::new(0));
+    let result = Reconcile::new(&handle, Arc::new(obj))
+        .effect(EffectA { cleaned_up: a.clone() })
+        .execute("test-finalizer", |_state, _prev: &LedgerFields| {
+            LedgerFields { touched: None }
+        })
+        .await;
+
+    assert_eq!(
+        result.unwrap(),
+        Action::await_change(),
+        "a racing pass finished the cleanup: the stale pass ends quietly"
+    );
+    assert_eq!(
+        a.load(Ordering::Relaxed),
+        1,
+        "the stale pass still runs its cleanup — effects must be idempotent"
+    );
+}
+
+/// The scoping guard: the same 404 shape surfacing from an effect call on
+/// a *different* object is an ordinary error and must stay loud. Only the
+/// finalizer patches on the reconciled object itself are tolerated.
+#[tokio::test]
+async fn a_404_on_another_object_is_still_an_error() {
+    struct Effect404Elsewhere;
+
+    impl StateKey for Effect404Elsewhere {
+        type Value = ();
+    }
+
+    #[async_trait]
+    impl Effect<LedgerResource> for Effect404Elsewhere {
+        type Error = LedgerError;
+
+        async fn apply(
+            &self,
+            _cx: &ReconcileContext<LedgerResource>,
+            handle: &KubeHandle,
+            _state: &State,
+        ) -> Result<EffectOutcome<()>, Self::Error> {
+            // Patch a different object that does not exist: a real 404
+            // from the API, in the exact same error shape as the
+            // finalizer patches — but about some other object.
+            handle
+                .patch_finalizers::<LedgerResource>(
+                    &kubo::environment::ObjectRef::new("ns", "elsewhere"),
+                    vec![],
+                )
+                .await?;
+            Ok(EffectOutcome::Done(()))
+        }
+
+        async fn cleanup(
+            &self,
+            _cx: &ReconcileContext<LedgerResource>,
+            _handle: &KubeHandle,
+        ) -> Result<CleanupAction, Self::Error> {
+            Ok(CleanupAction::Done)
+        }
+    }
+
+    let world = World::builder().build().await;
+    let obj = make_obj("ns", "obj", false);
+    world.prefill((*obj).clone());
+    let handle = handle_for(&world);
+
+    let result = Reconcile::new(&handle, obj)
+        .effect(Effect404Elsewhere)
+        .execute("test-finalizer", |_state, _prev: &LedgerFields| {
+            LedgerFields { touched: None }
+        })
+        .await;
+
+    assert!(
+        result.is_err(),
+        "a 404 on an object other than the reconciled one must stay a loud error"
+    );
+}
