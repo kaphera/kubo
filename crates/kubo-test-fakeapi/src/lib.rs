@@ -1416,11 +1416,11 @@ fn handle_object(
         // ── PATCH (SSA apply) ─────────────────────────────────────────────────
         (&Method::PATCH, None) if content_type.starts_with("application/apply-patch") => {
             let params = parse_query(query);
-            let manager = params.get("fieldManager").copied().unwrap_or("unknown");
+            let manager = params.get("fieldManager").cloned().unwrap_or("unknown".to_string());
             let force = params.get("force").map(|v| *v == "true").unwrap_or(false);
             let patch: Value = serde_json::from_slice(&body)?;
             let mut store = store.lock().unwrap();
-            match store.ssa_apply(key, manager, patch, force) {
+            match store.ssa_apply(key, &manager, patch, force) {
                 Ok(obj) => json_response(StatusCode::OK, obj),
                 Err(conflict) => json_response(
                     StatusCode::CONFLICT,
@@ -1430,7 +1430,7 @@ fn handle_object(
                         "status": "Failure",
                         "message": format!(
                             "Apply failed with 1 conflict: \"{}\": field \"{}\" is owned by manager \"{}\"",
-                            manager, conflict.field, conflict.owner
+                            &manager, conflict.field, conflict.owner
                         ),
                         "reason": "Conflict",
                         "details": {
@@ -1707,20 +1707,29 @@ fn parse_route(full_path: &str) -> Option<ParsedRoute> {
     }
 }
 
-// ── Query string parser ───────────────────────────────────────────────────────
+// ── Query string parser ─────────────────────────────────────────────────────────
 
-/// Parse `key=value` pairs from a URL query string.
-fn parse_query(query: &str) -> HashMap<&str, &str> {
+/// Parse `key=value` pairs from a URL query string, percent-decoding keys
+/// and values: the real apiserver decodes before matching, and clients
+/// (kube-rs) URL-encode query values — `labelSelector=a%2Fb%3Dc` must read
+/// back as `a/b=c` or selectors silently match nothing.
+fn parse_query(query: &str) -> HashMap<String, String> {
     query
         .split('&')
         .filter(|s| !s.is_empty())
         .filter_map(|pair| {
             let mut parts = pair.splitn(2, '=');
-            let key = parts.next()?;
-            let val = parts.next().unwrap_or("");
+            let key = percent_decode_str(parts.next()?);
+            let val = percent_decode_str(parts.next().unwrap_or(""));
             Some((key, val))
         })
         .collect()
+}
+
+fn percent_decode_str(raw: &str) -> String {
+    percent_encoding::percent_decode_str(raw)
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 // ── Label-selector matching ──────────────────────────────────────────────────

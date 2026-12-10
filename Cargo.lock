@@ -941,6 +941,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "percent-encoding",
  "rand",
  "serde_json",
  "tokio",
