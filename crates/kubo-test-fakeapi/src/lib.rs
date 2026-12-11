@@ -19,6 +19,8 @@
 //! - `PATCH` (object path) with any other content type — full-replace
 //!   upsert (`.../status` ignores the content type)
 //! - `PATCH .../status` — isolated status update + history recording
+//! - `PATCH .../scale` — the scale subresource: a merge patch applied to the
+//!   parent object, answered with an `autoscaling/v1` Scale projection
 //! - `DELETE` — finalizer-aware
 
 use std::{
@@ -1403,6 +1405,35 @@ fn handle_object(
             }
         }
 
+        // ── PATCH /scale ─────────────────────────────────────────────────────────
+        // The scale subresource of a workload object: a merge patch carrying
+        // `spec.replicas`, applied to the parent object, answered with the
+        // autoscaling/v1 `Scale` projection kube-client's `patch_scale` parses.
+        (&Method::PATCH, Some("scale")) => {
+            let patch: Value = serde_json::from_slice(&body)?;
+            let mut store = store.lock().unwrap();
+            match store.merge_patch(&key, patch) {
+                Some(obj) => {
+                    let replicas = obj
+                        .get("spec")
+                        .and_then(|spec| spec.get("replicas"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let scale = serde_json::json!({
+                        "kind": "Scale",
+                        "apiVersion": "autoscaling/v1",
+                        "metadata": {
+                            "name": key.name,
+                            "namespace": key.namespace,
+                        },
+                        "spec": { "replicas": replicas },
+                    });
+                    json_response(StatusCode::OK, scale)
+                }
+                None => json_response(StatusCode::NOT_FOUND, not_found_status(&key.name)),
+            }
+        }
+
         // ── PATCH (merge) ─────────────────────────────────────────────────────
         (&Method::PATCH, None) if content_type.starts_with("application/merge-patch+json") => {
             let patch: Value = serde_json::from_slice(&body)?;
@@ -1416,7 +1447,10 @@ fn handle_object(
         // ── PATCH (SSA apply) ─────────────────────────────────────────────────
         (&Method::PATCH, None) if content_type.starts_with("application/apply-patch") => {
             let params = parse_query(query);
-            let manager = params.get("fieldManager").cloned().unwrap_or("unknown".to_string());
+            let manager = params
+                .get("fieldManager")
+                .cloned()
+                .unwrap_or("unknown".to_string());
             let force = params.get("force").map(|v| *v == "true").unwrap_or(false);
             let patch: Value = serde_json::from_slice(&body)?;
             let mut store = store.lock().unwrap();
@@ -1884,6 +1918,54 @@ mod tests {
                 .list_refs("apps", "v1", "deployments", Some("prod"))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn patch_scale_updates_the_parent_and_answers_a_scale_projection() {
+        let server = FakeApiServer::new();
+        server.insert(
+            "apps",
+            "v1",
+            "deployments",
+            Some("prod"),
+            "web",
+            json!({ "metadata": { "name": "web" }, "spec": { "replicas": 1 } }),
+        );
+        let body = json!({ "spec": { "replicas": 3 } }).to_string();
+
+        let response = route(
+            &Method::PATCH,
+            "/apis/apps/v1/namespaces/prod/deployments/web/scale",
+            "",
+            "application/merge-patch+json",
+            Bytes::from(body),
+            Arc::clone(&server.store),
+        )
+        .expect("scale patch should route");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let stored = server
+            .get_raw("apps", "v1", "deployments", Some("prod"), "web")
+            .expect("the deployment must still be there");
+        assert_eq!(stored["spec"]["replicas"], 3, "the parent's replicas moved");
+    }
+
+    #[test]
+    fn patch_scale_on_a_missing_object_is_a_404() {
+        let server = FakeApiServer::new();
+        let body = json!({ "spec": { "replicas": 3 } }).to_string();
+
+        let response = route(
+            &Method::PATCH,
+            "/apis/apps/v1/namespaces/prod/deployments/web/scale",
+            "",
+            "application/merge-patch+json",
+            Bytes::from(body),
+            Arc::clone(&server.store),
+        )
+        .expect("scale patch should route");
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]
